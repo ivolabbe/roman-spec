@@ -1,0 +1,19 @@
+__pycache__/
+*.pyc
+scratch/
+.venv
+COMMIT
+*.egg-info/
+build/
+dist/
+# Files of one installation, kept beside the shared code and never committed: paths and accounts of a cluster, job chains, notes of a
+# production run. Put your own next to the code under these names.
+config_ozstar.yaml
+setup_ozstar.sh
+deploy.sh
+slurm/
+tools/
+DELIVERY.md
+docs/production_ozstar.md
+docs/improvements.toml
+docs/improving.md

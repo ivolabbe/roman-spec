@@ -1,0 +1,40 @@
+name: tests
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv venv --python 3.12 .venv && uv pip install --python .venv -e ".[dev,archive]"
+      - run: .venv/bin/ruff check --select F,E9 --ignore F841 .
+      - run: .venv/bin/python -m pytest -q
+  wheel:
+    # The package as a user gets it: built, installed outside the checkout (not editable), with public dependencies only.
+    runs-on: ubuntu-latest
+    env:
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv build --out-dir dist
+      - run: uv venv --python 3.12 "$RUNNER_TEMP/venv" && uv pip install --python "$RUNNER_TEMP/venv" dist/*.whl pytest pyarrow
+      - name: the plan of a run, in an empty folder with a three-line configuration
+        run: |
+          mkdir "$RUNNER_TEMP/demo" && cd "$RUNNER_TEMP/demo"
+          printf 'fields:\n  demo:\n    {catalog: catalog.fits, area: [52.4608, -52.5799, 90], maglim: 22}\n' > romanspec.yaml
+          "$RUNNER_TEMP/venv/bin/romanspec" run demo --plan | tee plan.txt
+          grep -q "6 measure" plan.txt
+      - name: tests against the installed package
+        # Tests that read files of the checkout (config_basic.yaml, config_ozstar.yaml) skip themselves here: fixture `checkout` in tests/conftest.py.
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -c "import romanspec; assert 'site-packages' in romanspec.__file__, romanspec.__file__"
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -q -rs tests

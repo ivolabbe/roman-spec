@@ -1,0 +1,9 @@
+# COSMOS: every source brighter than 22 mag within 60 arcsec of a position, in four prism images.
+# This is the whole configuration. Paths are relative to this folder, and everything else has a default below it:
+# the images in l2/, work files in work/v1/, the spectra in out/demo_prism/.
+fields:
+  demo:
+    catalog: catalog.fits                 # made by `romanspec catalog` from the catalogs of the archive
+    area: [150.29468, 2.34699, 60]        # RA, Dec (deg) and radius (arcsec) of what is extracted
+    maglim: 22                            # faintest source (AB)
+    prism: "--snr-min 3"                  # options of `romanspec extract`: keep a spectrum with S/N 3 per bin, or with a credible line

@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=77"]   # for `license` as an SPDX expression
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "roman-spec"
+dynamic = ["version"]   # src/romanspec/__init__.py
+description = "Roman WFI grism and prism spectra by sky position, from L2 detector images"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "Ivo Labbe"}]
+requires-python = ">=3.11"
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Science/Research",
+  "Topic :: Scientific/Engineering :: Astronomy",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+]
+# roman-wfi-grizli (trace models, stellar registration, cross orders of bright stars): a public fork, pinned to the commit that the
+# tests ran with (branch crds-0105; it accepts the CRDS context roman_0105.pmap of images calibrated after 2026-12-23).
+dependencies = [
+  "numpy",
+  "scipy",
+  "astropy",
+  "asdf",
+  "numba",
+  "matplotlib",
+  "PyYAML",
+  "roman-datamodels",
+  "roman-wfi-grizli @ git+https://github.com/ivolabbe/roman-wfi-grizli.git@b51f1af64ea2680ce2d2574ba2017f772c1346cc",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff"]
+archive = ["pyarrow"]   # `romanspec catalog`: reads the source catalogs of MAST (parquet)
+
+[project.urls]
+Repository = "https://github.com/ivolabbe/roman-spec"
+Documentation = "https://github.com/ivolabbe/roman-spec/tree/main/docs"
+Issues = "https://github.com/ivolabbe/roman-spec/issues"
+
+[project.scripts]
+romanspec = "romanspec.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "romanspec.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+romanspec = ["data/*.npz", "data/*.yaml", "data/*.md", "data/calib/*"]
+
+[tool.ruff]
+line-length = 130

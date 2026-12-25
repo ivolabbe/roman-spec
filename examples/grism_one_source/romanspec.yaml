@@ -1,0 +1,9 @@
+# Abell 3128: one emission-line galaxy in four grism images.
+# This is the whole configuration. Paths are relative to this folder, and everything else has a default below it:
+# the images in l2/, work files in work/v1/, the spectra in out/demo_grism/.
+fields:
+  demo:
+    catalog: catalog.fits                 # made by `romanspec catalog` from the catalogs of the archive
+    area: [52.63346, -52.57238, 3]        # RA, Dec (deg) and radius (arcsec) of what is extracted
+    maglim: 22                            # faintest source (AB)
+    grism: ""                             # options of `romanspec extract` for the grism; the key says that the field has grism data

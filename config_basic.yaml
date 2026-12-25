@@ -1,0 +1,18 @@
+# A configuration with every path written out: a tree of its own under the environment variable ROMAN_SPEC_ROOT, for any place where
+# the L2 images and a catalog are. Use it with ROMANSPEC_CONFIG=config_basic.yaml for the single commands (index, gaia, register,
+# reduce, extract). `romanspec run FIELD` also needs the key `fields`. All keys, and the shortest file: docs/configuration.md.
+l2_glob:
+  - ${ROMAN_SPEC_ROOT}/l2/p*/L2/{element}/r*_{element}_cal.asdf
+work: ${ROMAN_SPEC_ROOT}/work/v1        # out/ and deliver/ are beside work/
+run: ""
+gaia: ${ROMAN_SPEC_ROOT}/work/v1/gaia   # filled by `romanspec gaia`
+absflux:
+  grism: package                       # CRDS 0001 file bundled with roman_wfi_grizli
+  prism: ${ROMAN_SPEC_ROOT}/ref/roman_wfi_prism_absflux_0001.asdf   # from CRDS
+catalogs:                              # positions, sizes and broadband fluxes of the sources, one catalog per field: docs/catalog.md
+  a3128: ${ROMAN_SPEC_ROOT}/catalog/a3128.fits
+  cosmos: ${ROMAN_SPEC_ROOT}/catalog/cosmos.fits
+  edfn: ${ROMAN_SPEC_ROOT}/catalog/edfn.fits
+  edfs: ${ROMAN_SPEC_ROOT}/catalog/edfs.fits
+  pfac: ${ROMAN_SPEC_ROOT}/catalog/pfac.fits
+# release, census, code, plots, stars, dja: only in the production tree of the authors

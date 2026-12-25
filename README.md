@@ -52,6 +52,8 @@ fields:
 Everything else has a default below that folder: [docs/configuration.md](docs/configuration.md).
 
 ```bash
+romanspec init                       # writes a first romanspec.yaml here; set the catalog and the area in it
+romanspec check                      # what the configuration finds: images, catalog and its columns, stars; names what is missing
 romanspec run demo --plan            # the steps, what has finished, and the command of each step; runs nothing
 romanspec run demo                   # all steps; a second call goes on after the last step that finished
 romanspec run demo --from 3          # again from step 3 on (the same: --from register)
@@ -60,6 +62,8 @@ romanspec run demo --to reduce       # stop after step 4
 ```
 
 The spectra, tables and figures are then in `out/demo_grism/` and `out/demo_prism/`. `--element grism` runs one of the two.
+
+`romanspec --help` lists every command by group: where to start, the steps, more tools. `romanspec COMMAND --help` gives its options.
 
 ## Two examples
 

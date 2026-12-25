@@ -17,3 +17,7 @@ DELIVERY.md
 docs/production_ozstar.md
 docs/improvements.toml
 docs/improving.md
+# what a run makes beside its configuration
+work/
+out/
+l2/

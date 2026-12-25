@@ -166,6 +166,64 @@ def run(cfg: Config, t: Target, first: int | None, last: int, call: Callable[[li
     return 0
 
 
+def check(cfg: Config) -> tuple[list[str], bool]:
+    """What a configuration finds on disk, as lines for the screen, and whether a run can start: images, a catalog per field, its columns.
+
+    Nothing is opened but the tables' headers, and nothing is written.
+    """
+    import glob
+
+    from astropy.io import fits
+
+    from .sources import PIVOT
+    lines, ok = [f"configuration {cfg.path}", f"  products of the steps: {cfg.work}", f"  spectra: {cfg.root / 'out'}"], True
+    found = {e: sum(len(glob.glob(g.format(element=e), recursive=True)) for g in cfg.l2_glob) for e in ELEMENTS}
+    lines.append("images: " + ", ".join(f"{n} {e}" for e, n in found.items()) + f"  ({' or '.join(cfg.l2_glob)})")
+    if not sum(found.values()):
+        lines.append("  MISSING: no level-2 image matches. Put *_grism_cal.asdf or *_prism_cal.asdf there, or set `l2:`")
+        ok = False
+    lines.append(f"index: {len(Table.read(cfg.index))} images" if cfg.index.exists() else "index: not made yet (step 1, `romanspec index`)")
+    if not cfg.fields:
+        lines.append("fields: none. MISSING: name one under `fields:` with its catalog and area (`romanspec init` writes an example)")
+        ok = False
+    for name, f in cfg.fields.items():
+        ra, dec, radius = f["area"]
+        named = [e for e in ELEMENTS if e in f] or list(ELEMENTS)
+        lines.append(f"field {name}: {radius:g} arcsec around RA {ra:g} Dec {dec:g}, sources to {f.get('maglim', 22.0):g} mag, {' and '.join(named)}")
+        if name not in cfg.catalogs:
+            lines.append("  MISSING: no catalog. Set `catalog:` for the field")
+            ok = False
+            continue
+        try:
+            path = cfg.catalog(name)
+            if not path.exists():
+                lines.append(f"  MISSING: the catalog {path} is not there. `romanspec catalog` makes one from MAST catalogs; docs/catalog.md has the columns")
+                ok = False
+                continue
+            with fits.open(path) as h:
+                columns, rows = [c.lower() for c in h[1].columns.names], h[1].header["NAXIS2"]
+        except (OSError, IndexError, FileNotFoundError) as e:
+            lines.append(f"  MISSING: the catalog cannot be read as a FITS table ({type(e).__name__}: {e}). `romanspec catalog` makes one; docs/catalog.md has the columns")
+            ok = False
+            continue
+        bands = [b for b in PIVOT if f"f_{b}" in columns and f"e_{b}" in columns]
+        lack = [c for c in ("id", "ra", "dec") if c not in columns] + ([] if bands else ["f_<band> with e_<band>"])
+        lines.append(f"  catalog {path}: {rows:,} sources, bands {' '.join(bands) or 'none'}")
+        if lack:
+            lines.append(f"  MISSING columns: {', '.join(lack)} (docs/catalog.md)")
+            ok = False
+        lines += [f"  no column {c}: {why}" for c, why in (("flux_radius_arcsec", "every source is taken as a point source"), ("flag_star", "no source counts as a star"))
+                  if c not in columns]
+    gaia = cfg.gaia / "gaia_dr3.fits"
+    lines.append(f"Gaia stars: {gaia}" if gaia.exists() else "Gaia stars: not fetched yet (step 2, `romanspec gaia`, needs the internet)")
+    if found["prism"]:
+        prism = Path(cfg.absflux["prism"])
+        lines.append(f"response of the prism: {prism}" if prism.exists() else "response of the prism: not fetched yet (step 2, `romanspec refs`, needs the internet)")
+    lines.append("calibration: " + ("the one of the package" if cfg.calib != cfg.calib_own else str(cfg.calib)))
+    lines.append("ready: `romanspec run FIELD --plan` shows the steps" if ok else "not ready: see MISSING above")
+    return lines, ok
+
+
 def targets(cfg: Config, field: str, element: str | None, out: str | None, nproc: int, force: bool) -> list[Target]:
     """The targets of ``romanspec run FIELD``: the element asked for, else those that the field names, else both."""
     if field not in cfg.fields:

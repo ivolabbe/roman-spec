@@ -1,5 +1,8 @@
-"""Command line. ``romanspec run FIELD`` does all steps for a field of the configuration (:mod:`romanspec.pipeline`); each step is also a
-command of its own: ``index``, ``gaia``, ``refs``, ``pointing``, ``register``, ``reduce``, ``extract``, ``measure``. ``submit`` writes a SLURM array for one."""
+"""Command line. Every command is one entry of :data:`COMMANDS`: its group and line in ``romanspec --help``, its options and its function.
+
+``romanspec init`` writes a first configuration, ``romanspec check`` says what it finds, ``romanspec run FIELD`` does all steps for a field
+(:mod:`romanspec.pipeline`), and each step is also a command of its own.
+"""
 from __future__ import annotations
 
 import argparse
@@ -11,7 +14,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -19,16 +24,12 @@ from astropy.table import Table
 from scipy.spatial import cKDTree
 
 from . import broad as br
-from . import classify, config, contamination, cost, deliver, extract, logs, pipeline, quality, redshift, register, sources
+from . import __version__, classify, config, contamination, cost, deliver, extract, logs, pipeline, quality, redshift, register, sources
 from . import detector as det
 from . import index as ix
 from . import lines as ln
 
 log = logging.getLogger("romanspec")
-#: What `romanspec --help` says, in plain text.
-ABOUT = ("Roman WFI grism and prism spectra by sky position, from L2 images. `romanspec run FIELD` does all steps for a field of the "
-         "configuration; each step is also a command of its own (index, gaia, refs, pointing, register, reduce, extract, measure), and "
-         "`romanspec run FIELD --plan` prints them with the options of the field. `submit` writes a SLURM array for one.")
 EXPLAINED = redshift.COLUMNS | classify.COLUMNS | {"z_measured": ("", "redshift at which the line fluxes and widths were measured: z_prior where it exists, else z")}
 CONTINUUM_SNR = 3.0  # median S/N per bin above which the flux level is compared with the photometry
 
@@ -478,8 +479,8 @@ def _minutes(limit: str) -> float:
 
 def cmd_submit(cfg: config.Config, a: argparse.Namespace) -> None:
     """Write (and with --go submit) a SLURM array for ``register``, ``reduce`` or ``extract``."""
-    if not a.rest or a.rest[0] not in ("register", "reduce", "extract", "redshift", "rolls", "pointing", "measure"):
-        raise SystemExit("usage: romanspec submit --tasks N [--go] register|reduce|extract|redshift|rolls [options]")
+    if not a.rest or a.rest[0] not in ARRAYS:
+        raise SystemExit(f"usage: romanspec submit --tasks N [--go] {'|'.join(ARRAYS)} [options]")
     what = a.rest[0]
     logdir = cfg.work / "logs"
     logdir.mkdir(parents=True, exist_ok=True)
@@ -522,161 +523,291 @@ def cmd_submit(cfg: config.Config, a: argparse.Namespace) -> None:
         log.info("Submitted batch job %s", ":".join(ids))   # as a dependency takes them
 
 
-def parser() -> argparse.ArgumentParser:
-    """Command-line options."""
-    p = argparse.ArgumentParser(prog="romanspec", description=ABOUT)
-    p.add_argument("--config")
-    p.add_argument("-v", "--verbose", action="store_true")
-    p.add_argument("-q", "--quiet", action="store_true")
-    sub = p.add_subparsers(dest="command", required=True)
+# ---- the small commands -------------------------------------------------------------------------------------------------------------
 
-    def add(name: str, doc: str, select: bool = False) -> argparse.ArgumentParser:
-        s = sub.add_parser(name, help=doc, description=doc)
-        s.add_argument("--nproc", type=int, default=2)
-        s.add_argument("--array", type=int, help="number of array tasks; this one is $SLURM_ARRAY_TASK_ID")
-        s.add_argument("--element", choices=config.ELEMENTS)
-        if select:
-            s.add_argument("--program", nargs="+")
-            s.add_argument("--match", help="regular expression on the image name")
-            s.add_argument("--near", nargs=3, type=float, metavar=("RA", "DEC", "RADIUS_ARCSEC"), help="only exposures of this area")
-            s.add_argument("--overwrite", action="store_true")
-        return s
+STARTER = """# The configuration of this folder: `romanspec check` reads it and says what is there, `romanspec run {field}` does the work.
+# Paths are relative to this file. Every key with its default: docs/configuration.md.
+fields:
+  {field}:
+    catalog: catalog.fits     # the sources: id, ra, dec, f_<band>, e_<band> in nJy (docs/catalog.md); `romanspec catalog` makes one from MAST catalogs
+    area: [150.0, 2.0, 60]    # what is extracted: RA and Dec of the center in degrees, radius in arcsec
+    maglim: 22                # faintest source (AB mag)
+# l2: l2/**/*_{{element}}_cal.asdf   # the level-2 images of the archive; default: the folder l2 beside this file
+# work: work/v1                      # products of the steps; the spectra go to out/ beside it
+"""
 
-    add("index", "index the L2 images on disk")
-    add("pointing", "store the pointing keywords of the images (fast traces for faint sources)", True)
-    add("gaia", "fetch the Gaia stars around all pointings (login node)", True)
-    add("register", "fit the pointing shift per exposure", True)
-    s = add("reduce", "sky, alignment and contamination model per detector image", True)
-    s.add_argument("--uncorrected", action="store_true", help="ignore the stored response correction (first pass)")
-    s = add("calibrate", "measure profile and response on stars in the finished products")
-    s.add_argument("--response-only", action="store_true", help="keep profiles and flat: after an imaging release with other star fluxes")
-    s = add("extract", "extract by position, catalog id, list or area")
+
+def cmd_init(_: None, a: argparse.Namespace) -> int:
+    """Write a first ``romanspec.yaml``; an existing one is never replaced."""
+    f = Path(a.dir) / "romanspec.yaml"
+    if f.exists():
+        raise SystemExit(f"{f} exists: it is not replaced")
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(STARTER.format(field=a.field))
+    print(f"wrote {f}: set the catalog and the area of '{a.field}', put the images in {f.parent / 'l2'}, then `romanspec check`")
+    return 0
+
+
+def cmd_check(cfg: config.Config, a: argparse.Namespace) -> int:
+    lines, ok = pipeline.check(cfg)
+    print("\n".join(lines))
+    return 0 if ok else 1
+
+
+def cmd_catalog(_: None, a: argparse.Namespace) -> int:
+    from . import catalog
+    logging.basicConfig(level=logging.WARNING if a.quiet else logging.INFO, format="%(message)s")
+    catalog.write(a.files, a.out, a.radius)
+    return 0
+
+
+def cmd_run(cfg: config.Config, a: argparse.Namespace) -> int:
+    first = pipeline.number(a.only or a.first) if a.only or a.first else None
+    last = pipeline.number(a.only or a.last) if a.only or a.last else len(pipeline.STEPS) - 1
+    front = ["--config", str(cfg.path), *(["-v"] if a.verbose else []), *(["-q"] if a.quiet else [])]
+    return max(pipeline.run(cfg, t, first, last, lambda c: main(front + c), a.plan)
+               for t in pipeline.targets(cfg, a.field, a.element, a.out, a.nproc, a.force))
+
+
+def cmd_refs(cfg: config.Config, _: argparse.Namespace) -> None:
+    from roman_wfi_grizli.download import CRDS_REFERENCES, download
+    f = Path(cfg.absflux["prism"])
+    log.info("response of the prism: %s", download(f"{CRDS_REFERENCES}/{f.name}", f))
+
+
+def cmd_index(cfg: config.Config, a: argparse.Namespace) -> None:
+    t = ix.build(cfg, a.nproc)
+    for e in config.ELEMENTS:
+        log.info("%s: %d images", e, int((np.asarray(t["element"]).astype(str) == e).sum()))
+
+
+def _chosen(cfg: config.Config, a: argparse.Namespace) -> tuple[Table, Table, slice]:
+    """The index, its rows that the options select, and the part of them that this array task does."""
+    index = ix.load(cfg)
+    return index, _select(index, a), slice(int(_task()), None, a.array) if a.array and _task() else slice(None)
+
+
+def cmd_gaia(cfg: config.Config, a: argparse.Namespace) -> None:
+    log.info("wrote %s", register.fetch_gaia(cfg, _chosen(cfg, a)[1]))
+
+
+def cmd_pointing(cfg: config.Config, a: argparse.Namespace) -> None:
+    _, rows, part = _chosen(cfg, a)
+    with ProcessPoolExecutor(a.nproc) as ex:
+        list(ex.map(ix.write_pointing, [cfg] * len(rows[part]), [str(p) for p in rows["path"][part]], chunksize=4))
+
+
+def cmd_register(cfg: config.Config, a: argparse.Namespace) -> int:
+    index, rows, part = _chosen(cfg, a)
+    return int(bool(pool("register", [(cfg, index, e, a.overwrite) for e in sorted({str(e) for e in rows["exposure"]})[part]], a.nproc)))
+
+
+def cmd_reduce(cfg: config.Config, a: argparse.Namespace) -> int:
+    _, rows, part = _chosen(cfg, a)
+    return int(bool(pool("reduce", [(cfg, str(p), 5, a.overwrite, not a.uncorrected) for p in rows["path"][part]], a.nproc)))
+
+
+def cmd_calibrate(cfg: config.Config, a: argparse.Namespace) -> None:
+    from .calibrate import calibrate
+    for e in (a.element,) if a.element else config.ELEMENTS:
+        calibrate(cfg, e, a.nproc, response_only=a.response_only)
+
+
+def cmd_freeze(cfg: config.Config, a: argparse.Namespace) -> None:
+    deliver.freeze(cfg, a.field, a.element, a.version, a.images)
+
+
+def cmd_quality(cfg: config.Config, a: argparse.Namespace) -> None:
+    for d in a.dirs:
+        quality.delivery(cfg, Path(d))
+
+
+def cmd_summary(cfg: config.Config, a: argparse.Namespace) -> None:
+    for d in a.dirs:
+        s = deliver.describe(cfg, Path(d))
+        log.info("%s: flux over photometry %s; %s", Path(d).name, s["flux_over_photometry"], " ".join(s["changes"]))
+
+
+# ---- options ------------------------------------------------------------------------------------------------------------------------
+
+def _work(s: argparse.ArgumentParser) -> None:
+    s.add_argument("--nproc", type=int, default=2, help="processes at once (default 2)")
+    s.add_argument("--array", type=int, help=argparse.SUPPRESS)   # set by `submit`: the number of array tasks; this one is $SLURM_ARRAY_TASK_ID
+    s.add_argument("--element", choices=config.ELEMENTS, help="grism or prism (default: both)")
+
+
+def _images(s: argparse.ArgumentParser) -> None:
+    _work(s)
+    s.add_argument("--near", nargs=3, type=float, metavar=("RA", "DEC", "RADIUS"), help="only exposures that touch this circle (degrees, degrees, arcsec)")
+    s.add_argument("--program", nargs="+", help="only these program numbers")
+    s.add_argument("--match", help="only images whose name matches this regular expression")
+    s.add_argument("--overwrite", action="store_true", help="do again what exists")
+
+
+def _reduce(s: argparse.ArgumentParser) -> None:
+    _images(s)
+    s.add_argument("--uncorrected", action="store_true", help="without the in-flight response correction (the first pass of a calibration)")
+
+
+def _calibrate(s: argparse.ArgumentParser) -> None:
+    _work(s)
+    s.add_argument("--response-only", action="store_true", help="keep trace profiles and flat, fit the response again (after a catalog with other star fluxes)")
+
+
+def _extract_options(s: argparse.ArgumentParser) -> None:
+    _work(s)
     g = s.add_mutually_exclusive_group(required=True)
-    g.add_argument("--pos", nargs=2, type=float, action="append", metavar=("RA", "DEC"))
-    g.add_argument("--id", nargs="+", metavar="FIELD ID", help="field name, then catalog ids")
-    g.add_argument("--list", help="table with ra, dec and optional name or id")
-    g.add_argument("--area", nargs=3, type=float, metavar=("RA", "DEC", "RADIUS_ARCSEC"))
-    s.add_argument("--field", help="catalog for --area (default: the one covering its center)")
-    s.add_argument("--maglim", type=float, default=22.0, help="faintest source of --area")
-    s.add_argument("--patches", help="table of slurm/plan.py patches: the sources of each task")
+    g.add_argument("--pos", nargs=2, type=float, action="append", metavar=("RA", "DEC"), help="a position in degrees; repeat for more")
+    g.add_argument("--id", nargs="+", metavar="FIELD ID", help="a field of the configuration, then ids of its catalog")
+    g.add_argument("--list", help="a table with ra, dec and optionally name or id")
+    g.add_argument("--area", nargs=3, type=float, metavar=("RA", "DEC", "RADIUS"), help="all catalog sources in a circle (degrees, degrees, arcsec)")
+    s.add_argument("--field", help="the field whose catalog --area uses (default: the one that covers the center)")
+    s.add_argument("--maglim", type=float, default=22.0, help="faintest source of --area, AB mag (default 22)")
     s.add_argument("--snr-min", type=float, default=0.0, help="write only spectra with this median S/N per bin, or with a credible line")
-    s.add_argument("--out", default="spectra")
-    s.add_argument("--no-plots", action="store_true")
-    s.add_argument("--no-redshift", action="store_true")
     s.add_argument("--lines-only", action="store_true", help="write only spectra with a credible emission line")
-    s.add_argument("--no-reduce", action="store_true", help="use finished products only")
-    s.add_argument("--max-reduce", type=int, default=60)
-    s = add("redshift", "refit the redshifts of an extraction directory")
-    s.add_argument("dir")
-    s = add("measure", "redshifts, line fluxes, widths and broad-line test for a directory of spectra")
-    s.add_argument("dir")
-    s.add_argument("--keep-z", action="store_true", help="keep the redshifts of the summary tables")
-    s = add("rolls", "diagnostic figure per position angle and per exposure for a directory of spectra")
-    s.add_argument("dir")
-    s = add("freeze", "delivery from out/<field>_<element>_<version>, checked by the contract of the site; it becomes the newest")
-    s.add_argument("field")
-    s.add_argument("version")
-    s.add_argument("--images", type=int, required=True, help="number of detector images of the field, for the next scan")
-    s = add("quality", "quality plot of finished deliveries, for the Data quality page")
-    s.add_argument("dirs", nargs="+")
-    s = add("summary", "write SUMMARY.json of finished deliveries again")
-    s.add_argument("dirs", nargs="+")
-    s = sub.add_parser("run", help="all steps for a field of the configuration, some of them, or again from one of them",
-                       description="Steps: " + ", ".join(f"{i + 1} {n}" for i, n in enumerate(pipeline.NAMES)) + ". Without --from it goes on after the last "
-                       "step that finished. --plan prints the steps, their state and the command of each.")
-    s.add_argument("field")
+    s.add_argument("--out", default="spectra", help="folder of the spectra and tables (default: spectra)")
+    s.add_argument("--no-plots", action="store_true", help="no figures")
+    s.add_argument("--no-redshift", action="store_true", help="no redshift fit")
+    s.add_argument("--no-reduce", action="store_true", help="use only detector images that are reduced already")
+    s.add_argument("--max-reduce", type=int, default=60, help="most detector images to reduce on the way (default 60)")
+    s.add_argument("--patches", help=argparse.SUPPRESS)   # of a field chain: file with the task of each source
+
+
+def _folder(s: argparse.ArgumentParser) -> None:
+    _work(s)
+    s.add_argument("dir", help="folder of an extraction (--out of `extract`, out/<field>_<element> of `run`)")
+
+
+def _measure(s: argparse.ArgumentParser) -> None:
+    _folder(s)
+    s.add_argument("--keep-z", action="store_true", help="keep the redshifts of the summary tables, do not fit them again")
+
+
+def _run_options(s: argparse.ArgumentParser) -> None:
+    s.add_argument("field", help="a field of the configuration")
     s.add_argument("--element", choices=config.ELEMENTS, help="default: the elements that the field names, else both")
     s.add_argument("--from", dest="first", metavar="STEP", help="start at this step (name or number), also when it finished before")
     s.add_argument("--to", dest="last", metavar="STEP", help="stop after this step")
     s.add_argument("--only", metavar="STEP", help="this step alone")
-    s.add_argument("--plan", action="store_true", help="print the steps and their commands, run nothing")
+    s.add_argument("--plan", action="store_true", help="print the steps, their state and their commands; run nothing")
     s.add_argument("--force", action="store_true", help="align and reduce again what exists")
     s.add_argument("--out", help="folder of the spectra (default: out/<field>_<element> beside work/)")
-    s.add_argument("--nproc", type=int, default=2)
-    sub.add_parser("refs", help="fetch the response file of the prism from CRDS (internet)")
-    s = sub.add_parser("catalog", help="make the source catalog of a field from the public source catalogs of MAST (*_cat.parquet)",
-                       description="Joins the catalogs of any number of skycells, bands and visits into the table that the configuration names "
-                       "as the catalog of a field. No configuration is needed. Limits: see romanspec/catalog.py.")
-    s.add_argument("files", nargs="+", help="*_cat.parquet files of the archive")
+    s.add_argument("--nproc", type=int, default=2, help="processes at once (default 2)")
+
+
+def _init(s: argparse.ArgumentParser) -> None:
+    s.add_argument("dir", nargs="?", default=".", help="folder of the new project (default: here)")
+    s.add_argument("--field", default="demo", help="name of the first field (default: demo)")
+
+
+def _catalog(s: argparse.ArgumentParser) -> None:
+    s.add_argument("files", nargs="+", help="*_cat.parquet files of the archive: any number of skycells, bands and visits")
     s.add_argument("--out", required=True, help="the table to write, e.g. catalog.fits")
     s.add_argument("--radius", type=float, default=0.25, help="arcsec: entries this close are one source (default 0.25)")
-    s = sub.add_parser("submit", help="SLURM array for register, reduce or extract; options of that command follow")
-    s.add_argument("--tasks", type=int, required=True)
-    s.add_argument("--cpus", type=int, default=1)
-    s.add_argument("--mem", default="4G")
-    s.add_argument("--time", default="01:00:00")
-    s.add_argument("--note", default="")
-    s.add_argument("--partition")
-    s.add_argument("--dependency")
-    s.add_argument("--comment", default="", help="SLURM comment: names the chain, so that a second one is not started")
+
+
+def _freeze(s: argparse.ArgumentParser) -> None:
+    _work(s)
+    s.add_argument("field")
+    s.add_argument("version", help="as in out/<field>_<element>_<version>")
+    s.add_argument("--images", type=int, required=True, help="number of detector images of the field")
+
+
+def _deliveries(s: argparse.ArgumentParser) -> None:
+    _work(s)
+    s.add_argument("dirs", nargs="+", help="folders of deliveries")
+
+
+def _submit(s: argparse.ArgumentParser) -> None:
+    s.add_argument("--tasks", type=int, required=True, help="number of array tasks")
+    s.add_argument("--cpus", type=int, default=1, help="cores per task (default 1)")
+    s.add_argument("--mem", default="4G", help="memory per task (default 4G)")
+    s.add_argument("--time", default="01:00:00", help="time limit per task (default 1 h)")
+    s.add_argument("--partition", help="partitions; groups separated by / share the tasks, and `name*1.6` asks 1.6 times the time there")
+    s.add_argument("--dependency", help="as for sbatch, e.g. afterok:123")
+    s.add_argument("--comment", default="", help="SLURM comment of the jobs")
+    s.add_argument("--note", default="", help="a line for the batch script: why these numbers")
     s.add_argument("--go", action="store_true", help="submit; without it only the script is written")
-    s.add_argument("rest", nargs=argparse.REMAINDER)
+    s.add_argument("rest", nargs=argparse.REMAINDER, metavar="COMMAND ...", help="the command with its options: " + ", ".join(ARRAYS))
+
+
+# ---- the commands -------------------------------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Command:
+    """One command: where and how ``romanspec --help`` lists it, its options, and what it does."""
+
+    name: str
+    group: str
+    doc: str
+    run: Callable[[config.Config | None, argparse.Namespace], int | None]
+    options: Callable[[argparse.ArgumentParser], None]
+    configured: bool = True   # reads the configuration
+
+
+START, STEPS, MORE, DELIVER = "Start here", "The steps, one command each (`run` does them in this order)", "More", "Deliveries: versioned, checked sets of spectra of a field"
+ARRAYS = ("pointing", "register", "reduce", "extract", "measure", "redshift", "rolls")   # what `submit` can spread over array tasks
+COMMANDS = (
+    Command("init", START, "write a first romanspec.yaml in a folder", cmd_init, _init, False),
+    Command("check", START, "read the configuration and say what is there: images, catalogs, stars, calibration", cmd_check, lambda s: None),
+    Command("run", START, "all steps for a field, some of them, or again from one; --plan shows them", cmd_run, _run_options),
+    Command("index", STEPS, "1  find the level-2 images on disk and read their pointings", cmd_index, _work),
+    Command("gaia", STEPS, "2  fetch the Gaia stars around the pointings (needs the internet)", cmd_gaia, _images),
+    Command("refs", STEPS, "2  fetch the response file of the prism from CRDS (needs the internet)", cmd_refs, lambda s: None),
+    Command("pointing", STEPS, "3  store the pointing keywords of the images", cmd_pointing, _images),
+    Command("register", STEPS, "3  one pointing shift per exposure, from the Gaia stars on its detectors", cmd_register, _images),
+    Command("reduce", STEPS, "4  per detector image: sky, alignment of the traces, a model of every source", cmd_reduce, _reduce),
+    Command("extract", STEPS, "5  spectra by position, catalog id, list or area, stacked over the exposures", cmd_extract, _extract_options),
+    Command("measure", STEPS, "6  line fluxes, widths and the broad-line test for a folder of spectra", cmd_measure, _measure),
+    Command("catalog", MORE, "make the catalog of a field from the public source catalogs of MAST", cmd_catalog, _catalog, False),
+    Command("calibrate", MORE, "measure trace profiles and response on stars: a calibration of your own", cmd_calibrate, _calibrate),
+    Command("redshift", MORE, "fit the redshifts of a folder of spectra again", cmd_redshift, _folder),
+    Command("rolls", MORE, "a figure per roll angle and exposure for every spectrum of a folder", cmd_rolls, _folder),
+    Command("submit", MORE, "write a SLURM array for one of: " + ", ".join(ARRAYS), cmd_submit, _submit),
+    Command("freeze", DELIVER, "make a delivery from an extraction, describe and check it", cmd_freeze, _freeze),
+    Command("summary", DELIVER, "write the description of deliveries again", cmd_summary, _deliveries),
+    Command("quality", DELIVER, "quality figure of deliveries", cmd_quality, _deliveries),
+)
+
+
+def about() -> str:
+    """The commands by group, for ``romanspec --help``."""
+    width = max(len(c.name) for c in COMMANDS)
+    out = ["Roman WFI grism and prism spectra by sky position, from the level-2 images of the archive and a catalog of the field."]
+    for group in dict.fromkeys(c.group for c in COMMANDS):
+        out += ["", f"{group}:"] + [f"  {c.name:<{width}}  {c.doc}" for c in COMMANDS if c.group == group]
+    out += ["", "`romanspec COMMAND --help` lists the options of a command. The configuration is --config FILE, else $ROMANSPEC_CONFIG, else romanspec.yaml here."]
+    return "\n".join(out)
+
+
+def parser() -> argparse.ArgumentParser:
+    """The command line, built from :data:`COMMANDS`."""
+    p = argparse.ArgumentParser(prog="romanspec", description=about(), formatter_class=argparse.RawDescriptionHelpFormatter, usage="romanspec [-c FILE] [-v | -q] COMMAND ...")
+    p.add_argument("-c", "--config", metavar="FILE", help="the configuration (default: $ROMANSPEC_CONFIG, else romanspec.yaml in this folder)")
+    p.add_argument("-v", "--verbose", action="store_true", help="more on the screen")
+    p.add_argument("-q", "--quiet", action="store_true", help="warnings and errors only")
+    p.add_argument("--version", action="version", version=f"romanspec {__version__}")
+    sub = p.add_subparsers(dest="command", required=True, metavar="COMMAND", help=argparse.SUPPRESS)
+    for c in COMMANDS:
+        doc = c.doc.lstrip("0123456789 ")
+        c.options(sub.add_parser(c.name, prog=f"romanspec {c.name}", description=doc[0].upper() + doc[1:] + "." + (STEP_HELP if c.name == "run" else "")))
     return p
 
 
+STEP_HELP = (" Steps: " + ", ".join(f"{i + 1} {n}" for i, n in enumerate(pipeline.NAMES)) + ". Without --from it goes on after the last step that finished; "
+             "what finished is kept in run.json beside the spectra.")
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Entry point; returns 1 when some items of `register` or `reduce` failed."""
+    """Entry point; returns 1 when a command failed for some of its items."""
     a = parser().parse_args(argv)
-    if a.command == "catalog":   # before any configuration exists: the catalog is one of its inputs
-        from . import catalog
-        logging.basicConfig(level=logging.WARNING if a.quiet else logging.INFO, format="%(message)s")
-        catalog.write(a.files, a.out, a.radius)
-        return 0
+    command = next(c for c in COMMANDS if c.name == a.command)
+    if not command.configured:
+        return int(command.run(None, a) or 0)
     cfg = config.load(a.config)
-    logs.setup(cfg.work / "logs" / f"{a.command}_{time.strftime('%Y%m%dT%H%M%S')}_{os.getpid()}.log", a.verbose, a.quiet)
-    if a.command == "run":
-        first = pipeline.number(a.only or a.first) if a.only or a.first else None
-        last = pipeline.number(a.only or a.last) if a.only or a.last else len(pipeline.STEPS) - 1
-        front = ["--config", str(cfg.path), *(["-v"] if a.verbose else []), *(["-q"] if a.quiet else [])]
-        return max(pipeline.run(cfg, t, first, last, lambda c: main(front + c), a.plan)
-                   for t in pipeline.targets(cfg, a.field, a.element, a.out, a.nproc, a.force))
-    if a.command == "refs":
-        from roman_wfi_grizli.download import CRDS_REFERENCES, download
-        f = Path(cfg.absflux["prism"])
-        log.info("response of the prism: %s", download(f"{CRDS_REFERENCES}/{f.name}", f))
-    elif a.command == "index":
-        t = ix.build(cfg, a.nproc)
-        for e in config.ELEMENTS:
-            log.info("%s: %d images", e, int((np.asarray(t["element"]).astype(str) == e).sum()))
-    elif a.command == "extract":
-        cmd_extract(cfg, a)
-    elif a.command == "redshift":
-        cmd_redshift(cfg, a)
-    elif a.command == "measure":
-        cmd_measure(cfg, a)
-    elif a.command == "rolls":
-        cmd_rolls(cfg, a)
-    elif a.command == "submit":
-        cmd_submit(cfg, a)
-    elif a.command == "freeze":
-        deliver.freeze(cfg, a.field, a.element, a.version, a.images)
-    elif a.command == "quality":
-        for d in a.dirs:
-            quality.delivery(cfg, Path(d))
-    elif a.command == "summary":
-        for d in a.dirs:
-            s = deliver.describe(cfg, Path(d))
-            log.info("%s: flux over photometry %s; %s", Path(d).name, s["flux_over_photometry"], " ".join(s["changes"]))
-    elif a.command == "calibrate":
-        from .calibrate import calibrate
-        for e in (a.element,) if a.element else config.ELEMENTS:
-            calibrate(cfg, e, a.nproc, response_only=a.response_only)
-    else:
-        index = ix.load(cfg)
-        rows = _select(index, a)
-        part = slice(int(_task()), None, a.array) if a.array and _task() else slice(None)
-        if a.command == "gaia":
-            log.info("wrote %s", register.fetch_gaia(cfg, rows))
-        elif a.command == "pointing":
-            with ProcessPoolExecutor(a.nproc) as ex:
-                list(ex.map(ix.write_pointing, [cfg] * len(rows[part]), [str(p) for p in rows["path"][part]], chunksize=4))
-        elif a.command == "register":
-            jobs = [(cfg, index, e, a.overwrite) for e in sorted({str(e) for e in rows["exposure"]})[part]]
-            return int(bool(pool("register", jobs, a.nproc)))
-        else:
-            jobs = [(cfg, str(p), 5, a.overwrite, not a.uncorrected) for p in rows["path"][part]]
-            return int(bool(pool("reduce", jobs, a.nproc)))
-    return 0
+    if a.command != "check" and not getattr(a, "plan", False):   # a check and a plan write nothing
+        logs.setup(cfg.work / "logs" / f"{a.command}_{time.strftime('%Y%m%dT%H%M%S')}_{os.getpid()}.log", a.verbose, a.quiet)
+    return int(command.run(cfg, a) or 0)
 
 
 if __name__ == "__main__":

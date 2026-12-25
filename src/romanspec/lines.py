@@ -12,6 +12,12 @@ from .profiles import RADII
 
 # Cuts set on 1751 blank positions and 12377 sources of A3128 (2026-12-23): 0.17% of blank positions keep a line against 6.2% of
 # the sources, so about 3% of the lines are expected to be false; 47 of the 57 Halpha lines found in an independent list of H-alpha emitters in EDF-N stay.
+#: Part of the continuum that is added in quadrature to the error of every bin of the filtered spectrum: the search for lines and redshifts.
+FLOOR = 0.03
+#: The same for the fits of line fluxes and widths. With 3% the fits of bright sources had a chi2 per bin of 0.3, and every difference in BIC
+#: was divided by 1 + (0.03 S/N)^2: by 10 at a continuum S/N of 100. A continuum error that is smooth over a line complex is taken up by the
+#: continuum term of the fit; counted as noise of every bin it only weakened the test for broad lines where they can be seen (Ivo, 2026-12-25).
+FIT_FLOOR = 0.01
 SNR_MIN = 6.5       # detection
 #: Resolving power (wavelength over FWHM) of the stacked prism spectra against wavelength (A), measured on [O III] of 200 compact
 #: emitters in PFAC and EDF-S (2026-12-23), good to about 10%: 2.2 bins at 0.9 um, 2.8 at 1.5 um; the ends keep the width in bins.
@@ -89,8 +95,12 @@ def continuum(flux: np.ndarray, ok: np.ndarray, mask: np.ndarray, size: int) -> 
     return np.interp(np.arange(len(flux)), x, median_filter(flux[x], size, mode=ENDS))
 
 
-def flatten(wave: np.ndarray, flux: np.ndarray, err: np.ndarray, element: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def flatten(wave: np.ndarray, flux: np.ndarray, err: np.ndarray, element: str, floor: float = FLOOR) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Continuum-filtered spectrum: flux minus a running median with the lines masked, errors, and that median.
+
+    ``floor``: part of the continuum in the error that is returned. The mask of the lines always counts :data:`FLOOR`, so the filtered
+    flux is the same for every ``floor``: with 1% in the mask, more than half of the bins of a bright source counted as line, the mask gave
+    up, and the filter took a part of the broad lines for continuum (14 of 20 broad lines that the grism confirms were lost, 2026-12-25).
 
     The median spans about 1000 A, so everything smoother than a line goes: the source's continuum and the residual
     contamination. Where the filtered spectrum still scatters more than its errors (steps and ripples of neighbors' traces),
@@ -101,7 +111,7 @@ def flatten(wave: np.ndarray, flux: np.ndarray, err: np.ndarray, element: str) -
     f, mask = np.where(ok, flux, 0), np.zeros(len(flux), bool)
     cont = continuum(f, ok, mask, size)
     for _ in range(4):
-        iv = np.where(ok, 1 / (np.where(ok, err, 1) ** 2 + (0.03 * cont) ** 2), 0)
+        iv = np.where(ok, 1 / (np.where(ok, err, 1) ** 2 + (FLOOR * cont) ** 2), 0)   # not `floor`: see the docstring
         mask = np.zeros(len(flux), bool)
         for s in WIDTHS[element]:
             a, e = _filter(f - cont, iv, s)
@@ -112,7 +122,7 @@ def flatten(wave: np.ndarray, flux: np.ndarray, err: np.ndarray, element: str) -
             mask[:] = False
         cont = continuum(f, ok, mask, size)
     left = np.where(ok, flux - cont, np.nan)
-    total = np.hypot(err, 0.03 * cont)
+    total = np.hypot(err, floor * cont)
     pull = np.where(ok & ~mask, abs(left / total), np.nan)
     half = size // 3
     with warnings.catch_warnings():
@@ -166,7 +176,7 @@ def peak_snr(num: np.ndarray, weight: np.ndarray, ok: np.ndarray, element: str) 
     x = np.flatnonzero(good)
     size = 93 if element == "grism" else 25
     cont = np.interp(np.arange(len(f)), x, median_filter(f[x], size, mode=ENDS))
-    iv = np.where(good, 1 / (1 / np.where(good, w, 1) + (0.03 * cont) ** 2), 0)
+    iv = np.where(good, 1 / (1 / np.where(good, w, 1) + (FLOOR * cont) ** 2), 0)
     each = []
     for a, b in zip(num, weight, strict=True):
         use = ok & (b > 0)
@@ -212,14 +222,14 @@ def find(spec: Spectrum, nmax: int = 10) -> list[Line]:
     out: list[Line] = []
     cont = continuum(flux, ok, mask, size)
     for _ in range(3):   # the continuum under strong lines settles once they are masked
-        iv = np.where(ok, 1 / (spec.err**2 + (0.03 * cont) ** 2), 0)
+        iv = np.where(ok, 1 / (spec.err**2 + (FLOOR * cont) ** 2), 0)
         best = np.max([a / e for a, e in (_filter(flux - cont, iv, s) for s in WIDTHS[spec.element])], axis=0)
         core = best > 5
         mask = np.convolve(core, np.ones(9), "same") > 0
         if mask[ok].mean() > 0.5:
             mask[:] = False
         cont = continuum(flux, ok, mask, size)
-    iv = np.where(ok, 1 / (spec.err**2 + (0.03 * cont) ** 2), 0)
+    iv = np.where(ok, 1 / (spec.err**2 + (FLOOR * cont) ** 2), 0)
     left = flux - cont
     contam = np.nan_to_num(spec.contam)
     for _ in range(nmax):

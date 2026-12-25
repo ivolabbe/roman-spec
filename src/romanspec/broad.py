@@ -27,7 +27,7 @@ from .linefit import (  # noqa: F401  used by callers and tests
     to_table,
 )
 from .linefit import measure as _measure
-from .lines import flatten
+from .lines import FIT_FLOOR, flatten
 from .profiles import GRID, RADII, exponential
 from .sources import flambda, without_lines
 
@@ -90,7 +90,7 @@ def setup_for(element: str, kind: int, wave: np.ndarray, dwave: np.ndarray, fiel
         return float(np.hypot(resolution.fwhm(element, c, field), size * np.interp(c, wave, dwave)))
     # the prism has R = 65 to 170: a broad line must be wider than the resolution itself, as for the NIRSpec prism
     low = {"over_lsf": 1.0, "min_bins": 16, "integrate": True} if element == "prism" else {}
-    return Setup(lsf, flatten=lambda w, f, e: flatten(w, f, e, element)[:2], **low)
+    return Setup(lsf, flatten=lambda w, f, e: flatten(w, f, e, element, FIT_FLOOR)[:2], **low)
 
 
 def measure(wave: np.ndarray, dwave: np.ndarray, flux: np.ndarray, err: np.ndarray, z: float, kind: int, element: str,

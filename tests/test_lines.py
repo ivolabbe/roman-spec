@@ -1,5 +1,6 @@
 """Line finder on synthetic spectra: a real line at two rolls, a contaminant at one, and noise only."""
 import numpy as np
+import pytest
 
 from romanspec import lines
 from romanspec.extract import HALF2D, Single, Spectrum, combine, wave_edges
@@ -134,3 +135,20 @@ def test_the_noisy_ends_do_not_lower_the_signal_to_noise() -> None:
     spec = Spectrum(0, 0, "prism", edges, np.full(n, 3.1), err, np.zeros(n), np.ones(n), np.zeros((n, 3)), [])
     core = (wave > 8000) & (wave < 17800)
     assert lines.in_band("prism", np.array([7800.0]))[0] and spec.snr == np.median((spec.flux / err)[core])
+
+
+def test_the_fit_counts_one_percent_of_the_continuum_as_error_and_the_search_three() -> None:
+    """Ivo, 2026-12-25: with 3% the line fits of bright sources had a chi2 per bin of 0.3 and the test for a broad line was ten times too weak."""
+    from romanspec import broad
+    wave = np.arange(10500.0, 18500.0, 10.8)
+    flux, err = np.full(len(wave), 1e-17), np.full(len(wave), 1e-19)            # continuum S/N 100 per bin
+    search = lines.flatten(wave, flux, err, "grism")[1]
+    fit = lines.flatten(wave, flux, err, "grism", lines.FIT_FLOOR)[1]
+    assert np.nanmedian(search) == pytest.approx(np.hypot(1e-19, 0.03e-17), rel=1e-6) and np.nanmedian(fit) == pytest.approx(np.hypot(1e-19, 0.01e-17), rel=1e-6)
+    assert broad.FIT_FLOOR == 0.01 and lines.FLOOR == 0.03
+    # a bright source with a broad line: the filtered flux does not depend on the term, only the error does
+    bright = flux + 3e-18 * np.exp(-0.5 * ((wave - 14000) / 250) ** 2) + np.random.default_rng(3).normal(0, 1e-19, len(wave))
+    a3, e3, _ = lines.flatten(wave, bright, err, "grism")
+    a1, e1, _ = lines.flatten(wave, bright, err, "grism", lines.FIT_FLOOR)
+    np.testing.assert_array_equal(a1, a3)
+    assert np.nanmedian(e1 / e3) < 0.5 and np.nanmax(a1) > 2e-18

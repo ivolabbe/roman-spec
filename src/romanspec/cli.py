@@ -369,7 +369,7 @@ def measure_file(f: Path, z: float, phot: tuple | None) -> dict:
     values.setdefault("bl_focus", np.nan)   # the column exists in a delivery without a broad line too
     if models:
         hdus.append(fits.BinTableHDU(Table(br.to_table(models, len(wave))), name="LINEFIT"))
-        flat, noise, _ = ln.flatten(wave, flux, err, element)   # the data that the curves are drawn on
+        flat, noise, _ = ln.flatten(wave, flux, err, element, ln.FIT_FLOOR)   # the data that the curves are drawn on, with the errors of the fit
         hdus.append(fits.BinTableHDU(Table({"flux": (flat * 1e18).astype(np.float32), "err": (noise * 1e18).astype(np.float32)}), name="LINESPEC"))
     part = f.with_suffix(".part")
     fits.HDUList(hdus).writeto(part, overwrite=True)
